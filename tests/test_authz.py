@@ -1367,9 +1367,12 @@ def test_validated_unexpected_exception(
     }
     context = {}
 
-    # This should re-raise the ValueError after printing debug info
-    with pytest.raises(ValueError, match="Unexpected error occurred"):
-        test_handler_unexpected_exception(event, context)
+    # Unexpected errors become a JSON 500 (with CORS headers) instead of crashing
+    # the Lambda, which API Gateway would report as a header-less 502.
+    resp = test_handler_unexpected_exception(event, context)
+    assert resp["statusCode"] == 500
+    assert json.loads(resp["body"]) == {"error": "Internal server error"}
+    assert resp["headers"]["Access-Control-Allow-Origin"] == "*"
 
 
 @patch("pycommon.authz.boto3.resource")
@@ -2782,11 +2785,11 @@ def test_validated_unexpected_exception_with_tracking(
     }
     context = MagicMock()
 
-    # Should re-raise the exception
-    with pytest.raises(ValueError, match="Unexpected error"):
-        handler(event, context)
+    # Should return a 500 response rather than raising
+    resp = handler(event, context)
+    assert resp["statusCode"] == 500
 
-    # Verify tracking happened before re-raising (covers lines 916-928)
+    # Verify tracking happened (covers lines 916-928)
     assert mock_tracker.start_tracking.called
     assert mock_tracker.end_tracking.called
     assert mock_tracker.record_metrics.called
@@ -2896,9 +2899,9 @@ def test_validated_without_tracking_exception(
     }
     context = MagicMock()
 
-    # Should raise the exception (not caught by decorator)
-    with pytest.raises(ValueError, match="Test exception"):
-        handler(event, context)
+    # Should return a 500 response rather than raising
+    resp = handler(event, context)
+    assert resp["statusCode"] == 500
 
     # Verify tracking was NOT called even during exception handling
     # (validate_body=False skips tracking in exception handler too)
@@ -3101,9 +3104,9 @@ def test_validated_with_polling_unexpected_exception(
     }
     context = {}
 
-    # Should raise the exception
-    with pytest.raises(ValueError, match="Unexpected error"):
-        test_handler(event, context)
+    # Should return a 500 response rather than raising
+    resp = test_handler(event, context)
+    assert resp["statusCode"] == 500
 
     # Verify poll status was marked as failed
     update_calls = [
@@ -3523,9 +3526,9 @@ def test_validated_with_polling_unexpected_exception_finalize_failure(
     }
     context = {}
 
-    # Should raise the exception
-    with pytest.raises(ValueError, match="Unexpected"):
-        test_handler(event, context)
+    # Should return a 500 response rather than raising
+    resp = test_handler(event, context)
+    assert resp["statusCode"] == 500
 
 
 @patch.dict(

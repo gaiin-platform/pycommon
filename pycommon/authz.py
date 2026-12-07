@@ -47,6 +47,12 @@ logger = getLogger("authz")
 
 ALGORITHMS = ["RS256"]
 
+# API Gateway's ``cors: true`` only answers the OPTIONS preflight. For Lambda-proxy
+# integrations the function must put CORS headers on the real response itself, or
+# browsers will refuse to expose it. Matches the preflight's Allow-Origin value;
+# requests authenticate with a bearer token (no cookies), so "*" is safe here.
+CORS_HEADERS: Dict[str, str] = {"Access-Control-Allow-Origin": "*"}
+
 # PyJWT errors that mean "the signature was fine but a claim was not acceptable"
 _JWT_CLAIM_ERRORS = (
     jwt.InvalidIssuerError,
@@ -935,6 +941,31 @@ def _finalize_poll_status_record(
         logger.warning(f"Failed to finalize poll status record: {e}")
 
 
+def _claims_for_token(
+    event: Dict[str, Any], context: Any, token: str, api_accessed: bool
+) -> Dict[str, Any]:
+    """Resolve claims for a bearer token, mapping API-key rejections to HTTP errors.
+
+    ``api_claims`` signals a bad key with LookupError / PermissionError /
+    UnknownApiUserException. None of those are HTTPExceptions, so left alone they
+    escape the Lambda as a crash (API Gateway 502) instead of a 401/403.
+    """
+    if not api_accessed:
+        return get_claims(token)
+    try:
+        return api_claims(event, context, token)
+    except UnknownApiUserException as e:
+        raise HTTPUnauthorized("Incorrect API key provided.") from e
+    except LookupError as e:
+        # Only the "key not found" LookupError raised by api_claims itself. Subclasses
+        # such as KeyError/IndexError are bugs or malformed records, not bad keys.
+        if type(e) is not LookupError:
+            raise
+        raise HTTPUnauthorized("Incorrect API key provided.") from e
+    except PermissionError as e:
+        raise HTTPException(403, str(e) or "Permission denied.") from e
+
+
 def validated(
     op: str,
     validate_body: bool = True,
@@ -984,11 +1015,7 @@ def validated(
                 token = _parse_token(event)
                 api_accessed = token[:4] == "amp-"
 
-                claims = (
-                    api_claims(event, context, token)
-                    if api_accessed
-                    else get_claims(token)
-                )
+                claims = _claims_for_token(event, context, token, api_accessed)
 
                 current_user = claims["username"]
                 logger.info(f"User: {current_user}")
@@ -1082,6 +1109,7 @@ def validated(
                 # Create response dictionary
                 result_dict = {
                     "statusCode": 200,
+                    "headers": dict(CORS_HEADERS),
                     "body": json.dumps(result, cls=CustomPydanticJSONEncoder),
                 }
 
@@ -1123,6 +1151,7 @@ def validated(
 
                 result_dict = {
                     "statusCode": e.status_code,
+                    "headers": dict(CORS_HEADERS),
                     "body": json.dumps({"error": f"Error: {e.status_code} - {e}"}),
                 }
 
@@ -1169,6 +1198,7 @@ def validated(
                 logger.error(f"ClaimException (invalid token): {e}")
                 return {
                     "statusCode": 401,
+                    "headers": dict(CORS_HEADERS),
                     "body": json.dumps(
                         {"error": "Unauthorized: invalid or malformed token"}
                     ),
@@ -1203,12 +1233,18 @@ def validated(
                             f"Failed to mark poll status as failed: {poll_error}"
                         )
 
-                # Track unexpected errors before re-raising
+                # Return a JSON 500 (with CORS headers) rather than raising: a raised
+                # exception becomes an API Gateway 502 with no CORS headers, which a
+                # browser reports only as an opaque network error. The traceback is
+                # logged above and the failure is still tracked below.
+                result_dict = {
+                    "statusCode": 500,
+                    "headers": dict(CORS_HEADERS),
+                    "body": json.dumps({"error": "Internal server error"}),
+                }
+
+                # Track unexpected errors
                 if should_track and tracking_context:
-                    result_dict = {
-                        "statusCode": 500,
-                        "body": json.dumps({"error": "Internal server error"}),
-                    }
                     metrics = tracker.end_tracking(
                         tracking_context=tracking_context,
                         result=result_dict,
@@ -1219,7 +1255,7 @@ def validated(
                     )
                     tracker.record_metrics(metrics)
 
-                raise
+                return result_dict
             finally:
                 # Always deactivate poll tracking
                 if support_polling and poll_request_id:
