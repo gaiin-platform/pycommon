@@ -235,6 +235,7 @@ def chat_streaming(
             response.raise_for_status()
 
     error_message = None
+    error_status = None
 
     # Process the streamed response
     for line in response.iter_lines():
@@ -247,6 +248,12 @@ def chat_streaming(
                     # Check for error in the response
                     if "error" in data:
                         error_message = data["error"]
+                        # The chat service may add the HTTP-style status of the
+                        # failure (e.g. 404 for an assistant the caller cannot
+                        # use) so callers can tell client errors from server ones.
+                        status = data.get("status")
+                        if isinstance(status, int) and not isinstance(status, bool):
+                            error_status = status
                         logger.error(
                             f"Error detected from chat service: " f"{error_message}"
                         )
@@ -263,4 +270,9 @@ def chat_streaming(
 
     # If we found an error, raise an exception to propagate it back
     if error_message:
+        if error_status:
+            # Same message format as a non-200 response above.
+            raise Exception(
+                f"Request failed with status {error_status}: {error_message}"
+            )
         raise Exception(f"{error_message}")
