@@ -203,6 +203,52 @@ class TestChatStreaming:
             "Error detected from chat service: Service temporarily unavailable"
         )
 
+    def test_chat_streaming_error_in_stream_with_status(self):
+        """A stream error that reports a status keeps it in the message."""
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.iter_lines.return_value = [
+            b'data: {"s": "meta", "state": {}}',
+            b'{"error": "Provided Assistant ID is invalid", "status": 404}',
+        ]
+
+        with patch("pycommon.llm.chat.requests.post", return_value=mock_response):
+            with patch("pycommon.llm.chat.logger"):
+                with pytest.raises(Exception) as exc_info:
+                    chat_streaming(
+                        "https://api.example.com/chat",
+                        "test_token",
+                        {"messages": []},
+                        lambda x: None,
+                        lambda x: None,
+                    )
+
+        assert (
+            str(exc_info.value)
+            == "Request failed with status 404: Provided Assistant ID is invalid"
+        )
+
+    def test_chat_streaming_error_in_stream_ignores_non_integer_status(self):
+        """A status that is not an integer (or is a bool) is not used."""
+        for status in ("404", True, None):
+            mock_response = Mock()
+            mock_response.status_code = 200
+            mock_response.iter_lines.return_value = [
+                ('data: {"error": "boom", "status": %s}' % json.dumps(status)).encode()
+            ]
+
+            with patch("pycommon.llm.chat.requests.post", return_value=mock_response):
+                with patch("pycommon.llm.chat.logger"):
+                    with pytest.raises(Exception) as exc_info:
+                        chat_streaming(
+                            "https://api.example.com/chat",
+                            "test_token",
+                            {"messages": []},
+                            lambda x: None,
+                        )
+
+            assert str(exc_info.value) == "boom"
+
     def test_chat_streaming_with_json_decode_error_in_stream(self):
         """Test chat_streaming with JSON decode error in response stream."""
         mock_response = Mock()
