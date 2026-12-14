@@ -25,6 +25,7 @@ from pycommon.authz import (
     setup_validated,
     validated,
 )
+from pycommon.const import NO_RATE_LIMIT
 from pycommon.exceptions import (
     ClaimException,
     EnvVarError,
@@ -135,6 +136,93 @@ def test_get_claims_success(
     assert result["account"] == "mock_account"
     assert result["allowed_access"] == ["full_access"]
     assert result["rate_limit"] == {"rate": 42, "period": "Hourly"}
+
+
+@pytest.mark.parametrize(
+    "accounts, expected_account, expected_rate_limit",
+    [
+        # A saved account list does not have to mark a default (the save schema only
+        # requires id + name). This used to crash every authenticated request with
+        # KeyError: 'isDefault'. With no default the user falls back to general_account
+        # and the entry's rate limit is not applied.
+        (
+            [
+                {
+                    "id": "acct-1",
+                    "name": "Acct",
+                    "rateLimit": {"rate": 10, "period": "day"},
+                }
+            ],
+            "general_account",
+            NO_RATE_LIMIT,
+        ),
+        ([{"id": "acct-1", "name": "Acct"}], "general_account", NO_RATE_LIMIT),
+        # An explicit default is still honoured when other entries omit the flag.
+        (
+            [
+                {"id": "acct-1", "name": "One"},
+                {
+                    "id": "acct-2",
+                    "name": "Two",
+                    "isDefault": True,
+                    "rateLimit": {"rate": 5, "period": "day"},
+                },
+            ],
+            "acct-2",
+            {"rate": 5, "period": "day"},
+        ),
+        # isDefault: False is still "not the default".
+        (
+            [{"id": "acct-1", "name": "One", "isDefault": False}],
+            "general_account",
+            NO_RATE_LIMIT,
+        ),
+    ],
+)
+@patch("pycommon.authz.requests.get")
+@patch("pycommon.authz.os.environ.get")
+@patch("pycommon.authz.boto3.resource")
+@patch("pycommon.authz.jwt.get_unverified_header")
+@patch("pycommon.authz.jwt.decode")
+@patch("pycommon.dal.DAL")
+def test_get_claims_accounts_without_is_default(
+    mock_dal_class,
+    mock_decode,
+    mock_get_header,
+    mock_boto3,
+    mock_get_env,
+    mock_requests_get,
+    accounts,
+    expected_account,
+    expected_rate_limit,
+):
+    mock_get_env.side_effect = lambda key, default: {
+        "OAUTH_ISSUER_BASE_URL": "http://mock-issuer.com",
+        "OAUTH_AUDIENCE": "mock-audience",
+        "ACCOUNTS_DYNAMO_TABLE": "mock-accounts-table",
+        "ADDITIONAL_CHARGES_TABLE": "mock-additional-charges-table",
+        "COGNITO_USERS_DYNAMODB_TABLE": "mock-cognito-table",
+        "IDP_PREFIX": "mockprefix",
+    }.get(key, default)
+    mock_requests_get.return_value = MagicMock(
+        ok=True,
+        json=MagicMock(return_value={"keys": [{"kid": "mock_kid", "key": "mock_key"}]}),
+    )
+    mock_get_header.return_value = {"kid": "mock_kid"}
+    mock_decode.return_value = {"username": "mockprefix_mockuser"}
+    mock_dal_class.return_value.User.get_by_user_id.return_value = {
+        "user_id": "mockuser"
+    }
+
+    mock_table = MagicMock()
+    mock_table.get_item.return_value = {"Item": {"accounts": accounts}}
+    mock_boto3.return_value.Table.return_value = mock_table
+
+    result = get_claims("mock_token")
+
+    assert result["username"] == "mockuser"
+    assert result["account"] == expected_account
+    assert result["rate_limit"] == expected_rate_limit
 
 
 @patch("pycommon.authz.requests.get")

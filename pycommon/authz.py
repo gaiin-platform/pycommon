@@ -384,7 +384,8 @@ def get_claims(token: str) -> dict:
 
     accounts: List[dict] = response.get("Item", {}).get("accounts", [])
     for acct in accounts:
-        if acct["isDefault"]:
+        # isDefault is optional in a saved account list (only id + name are required).
+        if acct.get("isDefault"):
             account = acct["id"]
             if acct.get("rateLimit"):
                 rate_limit = acct["rateLimit"]
